@@ -393,12 +393,18 @@ public class DefaultCqlFactory extends CacheableCqlFactory {
     String comma = "";
     for (AttributeDescriptor<?> a : attributes) {
       columns.append(comma);
-      columns.append(toUnderScore(toColName(a)));
-      comma = ", ";
+      final String payloadCol;
       if (a.isWildcard()) {
-        columns.append(comma);
-        columns.append(toUnderScore(toPayloadCol(a)));
+        columns.append(toUnderScore(toColName(a)));
+        columns.append(", ");
+        payloadCol = toUnderScore(toPayloadCol(a));
+      } else {
+        payloadCol = toUnderScore(toColName(a));
       }
+      columns.append(payloadCol);
+      columns.append(", WRITETIME(");
+      columns.append(payloadCol);
+      columns.append(")");
       comma = ", ";
     }
     String query =

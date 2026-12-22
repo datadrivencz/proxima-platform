@@ -451,7 +451,18 @@ public class DefaultCqlFactoryTest {
             null);
     assertTrue(statement instanceof SimpleStatement);
     assertEquals(
-        "SELECT hgw, my_attribute FROM my_table WHERE token(hgw) >= 0 AND token(hgw) < 100",
+        "SELECT hgw, my_attribute, WRITETIME(my_attribute) FROM my_table"
+            + " WHERE token(hgw) >= 0 AND token(hgw) < 100",
+        ((SimpleStatement) statement).getQuery());
+    statement =
+        factory.scanPartition(
+            List.of(attr, attr),
+            new CassandraPartition(0, Long.MIN_VALUE, Long.MAX_VALUE, 0, 100, false),
+            null);
+    assertTrue(statement instanceof SimpleStatement);
+    assertEquals(
+        "SELECT hgw, my_attribute, WRITETIME(my_attribute), my_attribute, WRITETIME(my_attribute) FROM my_table"
+            + " WHERE token(hgw) >= 0 AND token(hgw) < 100",
         ((SimpleStatement) statement).getQuery());
 
     statement =
@@ -461,7 +472,48 @@ public class DefaultCqlFactoryTest {
             null);
     assertTrue(statement instanceof SimpleStatement);
     assertEquals(
-        "SELECT hgw, device, my_col FROM my_table WHERE token(hgw) >= 0 AND token(hgw) <= 100",
+        "SELECT hgw, device, my_col, WRITETIME(my_col) FROM my_table"
+            + " WHERE token(hgw) >= 0 AND token(hgw) <= 100",
+        ((SimpleStatement) statement).getQuery());
+
+    statement =
+        factory.scanPartition(
+            List.of(attrWildcard, attrWildcard),
+            new CassandraPartition(0, Long.MIN_VALUE, Long.MAX_VALUE, 0, 100, true),
+            null);
+    assertTrue(statement instanceof SimpleStatement);
+    assertEquals(
+        "SELECT hgw, device, my_col, WRITETIME(my_col), device, my_col, WRITETIME(my_col) FROM my_table"
+            + " WHERE token(hgw) >= 0 AND token(hgw) <= 100",
+        ((SimpleStatement) statement).getQuery());
+
+    statement =
+        factory.scanPartition(
+            List.of(attr, attrWildcard),
+            new CassandraPartition(0, Long.MIN_VALUE, Long.MAX_VALUE, 0, 100, false),
+            null);
+    assertTrue(statement instanceof SimpleStatement);
+    assertEquals(
+        "SELECT hgw, my_attribute, WRITETIME(my_attribute), device, my_col, WRITETIME(my_col)"
+            + " FROM my_table WHERE token(hgw) >= 0 AND token(hgw) < 100",
+        ((SimpleStatement) statement).getQuery());
+  }
+
+  @Test
+  public void testScanPartitionWithExplicitSecondaryField() {
+    factory.setup(
+        entity,
+        URI.create("cassandra://wherever/my_table?data=my_col&primary=hgw&secondary=stamp"),
+        StringConverter.getDefault());
+    Statement statement =
+        factory.scanPartition(
+            Collections.singletonList(attrWildcard),
+            new CassandraPartition(0, Long.MIN_VALUE, Long.MAX_VALUE, 0, 100, true),
+            null);
+    assertTrue(statement instanceof SimpleStatement);
+    assertEquals(
+        "SELECT hgw, stamp, my_col, WRITETIME(my_col) FROM my_table"
+            + " WHERE token(hgw) >= 0 AND token(hgw) <= 100",
         ((SimpleStatement) statement).getQuery());
   }
 
