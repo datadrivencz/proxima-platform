@@ -28,6 +28,7 @@ import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import cz.o2.proxima.core.functional.UnaryFunction;
 import cz.o2.proxima.core.repository.AttributeDescriptor;
@@ -64,6 +65,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Getter;
 import lombok.Setter;
 import org.junit.After;
@@ -667,6 +669,246 @@ public class CassandraDBAccessorTest {
       List<Statement> executed = accessor.getExecuted();
       assertEquals(2, executed.size());
     }
+  }
+
+  @Test(timeout = 10000)
+  public void testBatchReaderWithWriteTime() throws InterruptedException {
+    TestDBAccessor accessor =
+        new TestDBAccessor(
+            entity,
+            URI.create("cassandra://host:9042/table/?primary=hgw"),
+            getCfg(DefaultCqlFactory.class, 2));
+    CassandraLogReader reader = accessor.newBatchReader(direct.getContext());
+
+    int numElements = 10;
+    long baseStampMillis = 1_700_000_000_000L;
+    List<Row> rows = new ArrayList<>();
+    for (int i = 0; i < numElements; i++) {
+      Row row = mock(Row.class);
+      when(row.size()).thenReturn(3);
+      when(row.getString(eq(0))).thenReturn("key" + i);
+      when(row.get(eq(1), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {(byte) i}));
+      when(row.get(eq(2), eq(Long.class))).thenReturn((baseStampMillis + i) * 1000L);
+      rows.add(row);
+    }
+    accessor.setRes(mockResultSetFromRows(rows));
+
+    List<StreamElement> consumed = observeSinglePartition(reader, Collections.singletonList(attr));
+
+    assertEquals(numElements, consumed.size());
+    for (int i = 0; i < numElements; i++) {
+      StreamElement el = consumed.get(i);
+      assertEquals("key" + i, el.getKey());
+      assertEquals(attr.getName(), el.getAttribute());
+      assertArrayEquals(new byte[] {(byte) i}, el.getValue());
+      assertEquals(baseStampMillis + i, el.getStamp());
+    }
+    List<Statement> executed = accessor.getExecuted();
+    assertEquals(1, executed.size());
+    assertTrue(executed.get(0) instanceof SimpleStatement);
+    assertTrue(
+        ((SimpleStatement) executed.get(0))
+            .getQuery()
+            .startsWith("SELECT hgw, dummy, WRITETIME(dummy) FROM table WHERE "));
+  }
+
+  @Test(timeout = 10000)
+  public void testBatchReaderWildcardWithWriteTime() throws InterruptedException {
+    Map<String, Object> cfg = getCfg(DefaultCqlFactory.class, DateToLongConverter.class);
+    cfg.put(CassandraDBAccessor.CQL_PARALLEL_SCANS, 2);
+    TestDBAccessor accessor =
+        new TestDBAccessor(
+            entity, URI.create("cassandra://host:9042/table/?primary=hgw&data=my_col"), cfg);
+    CassandraLogReader reader = accessor.newBatchReader(direct.getContext());
+
+    long stampMillis = 1_700_000_123_456L;
+    byte[] payload = new byte[] {1, 2};
+    Row row = mock(Row.class);
+    when(row.size()).thenReturn(4);
+    when(row.getString(eq(0))).thenReturn("key1");
+    when(row.getObject(eq(1))).thenReturn(new Date(1234567890000L));
+    when(row.get(eq(2), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(payload));
+    when(row.get(eq(3), eq(Long.class))).thenReturn(stampMillis * 1000L);
+    accessor.setRes(mockResultSetFromRows(Collections.singletonList(row)));
+
+    List<StreamElement> consumed =
+        observeSinglePartition(reader, Collections.singletonList(attrWildcard));
+
+    assertEquals(1, consumed.size());
+    StreamElement el = consumed.get(0);
+    assertEquals("key1", el.getKey());
+    assertEquals("device.1234567890000", el.getAttribute());
+    assertArrayEquals(payload, el.getValue());
+    assertEquals(stampMillis, el.getStamp());
+
+    List<Statement> executed = accessor.getExecuted();
+    assertEquals(1, executed.size());
+    assertTrue(executed.get(0) instanceof SimpleStatement);
+    assertTrue(
+        ((SimpleStatement) executed.get(0))
+            .getQuery()
+            .startsWith("SELECT hgw, device, my_col, WRITETIME(my_col) FROM table WHERE "));
+  }
+
+  @Test(timeout = 10000)
+  public void testBatchReaderMultipleAttributesWithWriteTimeAndNulls() throws InterruptedException {
+    TestDBAccessor accessor =
+        new TestDBAccessor(
+            entity,
+            URI.create("cassandra://host:9042/table/?primary=hgw&data=my_col"),
+            getCfg(DefaultCqlFactory.class, 2));
+    CassandraLogReader reader = accessor.newBatchReader(direct.getContext());
+
+    // Row 0: both regular and wildcard attributes present with distinct timestamps
+    Row row0 = mock(Row.class);
+    when(row0.size()).thenReturn(6);
+    when(row0.getString(eq(0))).thenReturn("k0");
+    when(row0.get(eq(1), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {1}));
+    when(row0.get(eq(2), eq(Long.class))).thenReturn(1000L * 1000L);
+    when(row0.getObject(eq(3))).thenReturn("s0");
+    when(row0.get(eq(4), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {2}));
+    when(row0.get(eq(5), eq(Long.class))).thenReturn(2000L * 1000L);
+
+    // Row 1: first attribute is null (with null WRITETIME), second attribute is present
+    Row row1 = mock(Row.class);
+    when(row1.size()).thenReturn(6);
+    when(row1.getString(eq(0))).thenReturn("k1");
+    when(row1.get(eq(1), eq(ByteBuffer.class))).thenReturn(null);
+    when(row1.get(eq(2), eq(Long.class))).thenReturn(null);
+    when(row1.getObject(eq(3))).thenReturn("s1");
+    when(row1.get(eq(4), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {3}));
+    when(row1.get(eq(5), eq(Long.class))).thenReturn(3000L * 1000L);
+
+    // Row 2: first attribute has WRITETIME 0L, second attribute is null
+    Row row2 = mock(Row.class);
+    when(row2.size()).thenReturn(6);
+    when(row2.getString(eq(0))).thenReturn("k2");
+    when(row2.get(eq(1), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {4}));
+    when(row2.get(eq(2), eq(Long.class))).thenReturn(0L);
+    when(row2.getObject(eq(3))).thenReturn("s2");
+    when(row2.get(eq(4), eq(ByteBuffer.class))).thenReturn(null);
+    when(row2.get(eq(5), eq(Long.class))).thenReturn(null);
+
+    // Row 3: first attribute present with null WRITETIME -> falls back to current time
+    Row row3 = mock(Row.class);
+    when(row3.size()).thenReturn(6);
+    when(row3.getString(eq(0))).thenReturn("k3");
+    when(row3.get(eq(1), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {5}));
+    when(row3.get(eq(2), eq(Long.class))).thenReturn(null);
+    when(row3.getObject(eq(3))).thenReturn("s3");
+    when(row3.get(eq(4), eq(ByteBuffer.class))).thenReturn(null);
+    when(row3.get(eq(5), eq(Long.class))).thenReturn(null);
+
+    accessor.setRes(mockResultSetFromRows(List.of(row0, row1, row2, row3)));
+
+    long before = System.currentTimeMillis();
+    List<StreamElement> consumed = observeSinglePartition(reader, List.of(attr, attrWildcard));
+    long after = System.currentTimeMillis();
+
+    assertEquals(5, consumed.size());
+
+    assertEquals("k0", consumed.get(0).getKey());
+    assertEquals("dummy", consumed.get(0).getAttribute());
+    assertArrayEquals(new byte[] {1}, consumed.get(0).getValue());
+    assertEquals(1000L, consumed.get(0).getStamp());
+
+    assertEquals("k0", consumed.get(1).getKey());
+    assertEquals("device.s0", consumed.get(1).getAttribute());
+    assertArrayEquals(new byte[] {2}, consumed.get(1).getValue());
+    assertEquals(2000L, consumed.get(1).getStamp());
+
+    assertEquals("k1", consumed.get(2).getKey());
+    assertEquals("device.s1", consumed.get(2).getAttribute());
+    assertArrayEquals(new byte[] {3}, consumed.get(2).getValue());
+    assertEquals(3000L, consumed.get(2).getStamp());
+
+    assertEquals("k2", consumed.get(3).getKey());
+    assertEquals("dummy", consumed.get(3).getAttribute());
+    assertArrayEquals(new byte[] {4}, consumed.get(3).getValue());
+    assertEquals(0L, consumed.get(3).getStamp());
+
+    assertEquals("k3", consumed.get(4).getKey());
+    assertEquals("dummy", consumed.get(4).getAttribute());
+    assertArrayEquals(new byte[] {5}, consumed.get(4).getValue());
+    assertTrue(consumed.get(4).getStamp() >= before && consumed.get(4).getStamp() <= after);
+  }
+
+  @Test(timeout = 10000)
+  public void testBatchReaderMultipleAttributesWithoutWriteTimeFallback()
+      throws InterruptedException {
+    TestDBAccessor accessor =
+        new TestDBAccessor(
+            entity,
+            URI.create("cassandra://host:9042/table/?primary=hgw&data=my_col"),
+            getCfg(TestCqlFactory.class, 2));
+    CassandraLogReader reader = accessor.newBatchReader(direct.getContext());
+
+    // Legacy CqlFactory row layout without WRITETIME columns: (key, attrVal, suffix, wildcardVal)
+    Row row = mock(Row.class);
+    when(row.size()).thenReturn(4);
+    when(row.getString(eq(0))).thenReturn("k0");
+    when(row.get(eq(1), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {1}));
+    when(row.getObject(eq(2))).thenReturn("s0");
+    when(row.get(eq(3), eq(ByteBuffer.class))).thenReturn(ByteBuffer.wrap(new byte[] {2}));
+    accessor.setRes(mockResultSetFromRows(Collections.singletonList(row)));
+
+    long before = System.currentTimeMillis();
+    List<StreamElement> consumed = observeSinglePartition(reader, List.of(attr, attrWildcard));
+    long after = System.currentTimeMillis();
+
+    assertEquals(2, consumed.size());
+
+    assertEquals("k0", consumed.get(0).getKey());
+    assertEquals("dummy", consumed.get(0).getAttribute());
+    assertArrayEquals(new byte[] {1}, consumed.get(0).getValue());
+    assertTrue(consumed.get(0).getStamp() >= before && consumed.get(0).getStamp() <= after);
+
+    assertEquals("k0", consumed.get(1).getKey());
+    assertEquals("device.s0", consumed.get(1).getAttribute());
+    assertArrayEquals(new byte[] {2}, consumed.get(1).getValue());
+    assertTrue(consumed.get(1).getStamp() >= before && consumed.get(1).getStamp() <= after);
+  }
+
+  private List<StreamElement> observeSinglePartition(
+      CassandraLogReader reader, List<AttributeDescriptor<?>> attributes)
+      throws InterruptedException {
+    List<StreamElement> consumed = Collections.synchronizedList(new ArrayList<>());
+    AtomicReference<Throwable> errorRef = new AtomicReference<>();
+    CountDownLatch latch = new CountDownLatch(1);
+    try (ObserveHandle handle =
+        reader.observe(
+            Collections.singletonList(reader.getPartitions().get(0)),
+            attributes,
+            new BatchLogObserver() {
+              @Override
+              public boolean onNext(StreamElement element) {
+                consumed.add(element);
+                return true;
+              }
+
+              @Override
+              public boolean onError(Throwable error) {
+                errorRef.set(error);
+                latch.countDown();
+                return false;
+              }
+
+              @Override
+              public void onCompleted() {
+                latch.countDown();
+              }
+            })) {
+      latch.await();
+      assertNull(errorRef.get());
+    }
+    return consumed;
+  }
+
+  private ResultSet mockResultSetFromRows(List<Row> rows) {
+    ResultSet res = mock(ResultSet.class);
+    when(res.iterator()).thenAnswer(inv -> rows.iterator());
+    when(res.all()).thenReturn(rows);
+    return res;
   }
 
   @Test(timeout = 10000)

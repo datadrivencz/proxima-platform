@@ -112,10 +112,13 @@ class CassandraLogReader implements BatchLogReader {
     result =
         accessor.execute(
             session -> accessor.getCqlFactory().scanPartition(attributes, partition, session));
+    int expectedColumnsWithWriteTime =
+        1 + attributes.stream().mapToInt(a -> a.isWildcard() ? 3 : 2).sum();
     for (Row row : result) {
       if (terminationContext.isCancelled()) {
         return false;
       }
+      boolean hasWriteTime = row.size() >= expectedColumnsWithWriteTime;
       String key = row.getString(0);
       int field = 1;
       for (AttributeDescriptor<?> attribute : attributes) {
@@ -127,7 +130,9 @@ class CassandraLogReader implements BatchLogReader {
           attributeName = attribute.toAttributePrefix() + suffix;
         }
         ByteBuffer bytes = row.get(field++, ByteBuffer.class);
+        Long writeTime = hasWriteTime ? row.get(field++, Long.class) : null;
         if (bytes != null) {
+          long stamp = writeTime != null ? writeTime / 1000L : System.currentTimeMillis();
           byte[] array = bytes.slice().array();
           StreamElement element =
               accessor
@@ -137,10 +142,11 @@ class CassandraLogReader implements BatchLogReader {
                       attribute,
                       key,
                       attributeName,
-                      System.currentTimeMillis(),
+                      stamp,
                       Offsets.empty(),
                       array);
-          if (!observer.onNext(element, BatchLogObservers.defaultContext(partition))) {
+          if (element != null
+              && !observer.onNext(element, BatchLogObservers.defaultContext(partition))) {
             return false;
           }
         }
